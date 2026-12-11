@@ -36,13 +36,6 @@ xcode-select --install   # once, for the compiler and SDK
 cargo run --release
 ```
 
-To get an `Intesomnia.app` you can drag into Applications:
-
-```sh
-cargo install cargo-bundle
-cargo bundle --release   # target/release/bundle/osx/Intesomnia.app
-```
-
 ### Linux
 
 Debian / Ubuntu:
@@ -57,6 +50,56 @@ Fedora: `sudo dnf install clang fontconfig-devel freetype-devel wayland-devel li
 
 GPUI renders with Vulkan, so a Vulkan driver must be installed (Mesa provides
 one for Intel and AMD). Wayland and X11 are both supported.
+
+## Packages
+
+The [CI workflow](https://github.com/carlrosell/intesomnia/actions/workflows/ci.yml) tests and packages native
+builds on pull requests, pushes to main and manual runs. Each job uploads
+one archive and its SHA-256 file as an Actions artifact. No tag or release
+is created. Extract the outer Actions download first. From the directory
+containing the archive, run `shasum -a 256 -c *.sha256` to check the download.
+
+- **macOS** — Unzip `Intesomnia-<version>-macos-<arch>.zip` and drag
+  `Intesomnia.app` into Applications. CI builds are ad hoc signed for testing.
+  macOS may block them because they are not notarized.
+- **Linux** — Extract `Intesomnia-<version>-linux-<arch>.tar.gz` and run
+  `./install.sh` inside the extracted folder without sudo. This installs
+  `~/.local/bin/intesomnia`, a desktop entry, the SVG icon and font licenses.
+  Run it again to upgrade or use `./install.sh --remove` to uninstall.
+  Your workspace is preserved. The executable needs compatible system
+  libraries and a Vulkan driver. Use `ldd ./intesomnia` to check linked
+  libraries or build locally on older distributions.
+
+### Package locally
+
+Start with the build dependencies above. Both scripts run a locked Cargo
+release build, read the version from Cargo metadata, verify a fresh extraction
+and write the archive and checksum to `dist/`. Supported native architectures
+are `arm64` and `x86_64`.
+
+```sh
+# Linux (Debian / Ubuntu)
+sudo apt install jq binutils desktop-file-utils libdigest-sha-perl
+./package-linux.sh
+
+# macOS
+brew install jq librsvg
+./package-macos.sh    # also leaves dist/Intesomnia.app
+```
+
+By default the macOS script signs ad hoc and submits nothing to Apple.
+For Developer ID signing, set `SIGN_IDENTITY` to a certificate in your
+keychain. To also notarize and staple the ticket, first save credentials
+with `xcrun notarytool store-credentials intesomnia`, then run the following command locally.
+
+```sh
+SIGN_IDENTITY="Developer ID Application: Example (TEAMID)" \
+  NOTARIZE=1 NOTARY_PROFILE=intesomnia ./package-macos.sh
+```
+
+The script verifies the extracted app with `codesign` and, for notarized
+builds, checks the ticket and Gatekeeper assessment. No signing credentials
+are needed in CI.
 
 ## Shortcuts
 

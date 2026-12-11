@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build:
@@ -14,16 +18,40 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux build dependencies
+        with:
+          persist-credentials: false
+      - name: Install Linux build and packaging dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config clang libfontconfig-dev libfreetype-dev \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
-            libxcb1-dev libzstd-dev libvulkan1
+            libxcb1-dev libzstd-dev libvulkan1 binutils desktop-file-utils jq libdigest-sha-perl
+      - name: Install macOS packaging dependencies
+        if: runner.os == 'macOS'
+        run: |
+          command -v jq || brew install jq
+          command -v rsvg-convert || brew install librsvg
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Test
         run: cargo test --locked
-      - name: Build release
-        run: cargo build --release --locked
+      - name: Build, package and verify
+        id: package
+        env:
+          SIGN_IDENTITY: "-"
+          NOTARIZE: "0"
+        run: |
+          case "$RUNNER_OS" in
+            Linux) ./package-linux.sh ;;
+            macOS) ./package-macos.sh ;;
+            *) exit 1 ;;
+          esac
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: |
+            dist/${{ steps.package.outputs.archive }}
+            dist/${{ steps.package.outputs.archive }}.sha256
+          if-no-files-found: error
+          compression-level: 0

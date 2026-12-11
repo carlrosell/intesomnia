@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Intesomnia
+GenericName=HTTP and GraphQL client
+Comment=Send HTTP requests and explore GraphQL APIs
+Exec=intesomnia
+Icon=intesomnia
+Terminal=false
+Categories=Development;
+Keywords=HTTP;API;GraphQL;REST;curl;
+StartupWMClass=intesomnia
