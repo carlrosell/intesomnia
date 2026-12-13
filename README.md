@@ -5,6 +5,8 @@
 A fast, native HTTP and GraphQL client in the spirit of Insomnia, written in
 Rust with [GPUI Kit](https://gpui-kit.com). Runs on macOS and Linux.
 
+![Intesomnia in dark mode, showing a GET request with query params and its JSON response](docs/screenshots/http-dark.png)
+
 - **HTTP requests**: any method, URL with a synced Params table, headers,
   JSON / text / XML / form URL-encoded / multipart bodies, Bearer and Basic auth.
 - **Paste a curl command**: in Chrome, Edge, Firefox or Safari dev tools,
@@ -26,6 +28,8 @@ Rust with [GPUI Kit](https://gpui-kit.com). Runs on macOS and Linux.
 - Everything is saved automatically.
 - **MCP server**: AI agents can list, edit and send your requests (see below).
 - **Updates**: checks GitHub once a day; installs in place on Mac.
+
+![Intesomnia in light mode, showing a GraphQL query with variables and its response](docs/screenshots/graphql-light.png)
 
 ## Download
 

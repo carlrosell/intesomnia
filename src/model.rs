@@ -256,7 +256,7 @@ impl Workspace {
         let mut gql = Request::new_graphql();
         gql.name = "Countries (GraphQL)".into();
         gql.url = "https://countries.trevorblades.com/graphql".into();
-        gql.graphql.query = "query Countries($code: String!) {\n  continent(code: $code) {\n    name\n    countries {\n      code\n      name\n      emoji\n    }\n  }\n}\n".into();
+        gql.graphql.query = "query Countries($code: ID!) {\n  continent(code: $code) {\n    name\n    countries {\n      code\n      name\n      emoji\n    }\n  }\n}\n".into();
         gql.graphql.variables = "{\n  \"code\": \"EU\"\n}".into();
 
         let selected = Some(get.id);
