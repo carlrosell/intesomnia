@@ -1,0 +1,46 @@
+[package]
+name = "intesomnia"
+version = "0.1.0"
+edition = "2024"
+description = "A fast desktop HTTP and GraphQL client built with GPUI Kit"
+license = "MIT"
+default-run = "intesomnia"
+
+[dependencies]
+gpui-kit = { version = "0.13", features = ["tree-sitter", "tree-sitter-graphql"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "brotli", "deflate", "zstd", "multipart"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+url = "2"
+base64 = "0.22"
+tree-sitter = "0.27"
+tree-sitter-graphql = "0.1"
+lsp-types = { version = "0.97", features = ["proposed"] }
+dirs = "6"
+uuid = { version = "1", features = ["v4", "serde"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+async-channel = "2"
+
+[features]
+# Offscreen PNG capture of the window for design review; see src/screenshot.rs.
+screenshot = ["gpui-kit/test-support", "dep:image"]
+
+
+# `cargo install cargo-bundle && cargo bundle --release` builds Intesomnia.app on macOS.
+[package.metadata.bundle]
+name = "Intesomnia"
+identifier = "com.intesomnia.app"
+category = "public.app-category.developer-tools"
+short_description = "HTTP and GraphQL client"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
