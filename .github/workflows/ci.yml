@@ -1,9 +1,15 @@
 name: CI
 
+# Tests and packages native builds on pull requests, pushes to main and manual
+# runs, keeping each archive as an Actions artifact. When a release is
+# published (by ./release.sh, which uploads the signed Mac app), the Linux
+# packages are built from the tag and attached to it.
 on:
   push:
     branches: [main]
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -14,7 +20,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          # The oldest supported runners, so Linux builds run on glibc 2.35+.
+          - os: ubuntu-22.04
+          - os: ubuntu-22.04-arm
+          - os: macos-latest
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -34,6 +44,14 @@ jobs:
           command -v rsvg-convert || brew install librsvg
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Check the tag matches Cargo.toml
+        if: github.event_name == 'release'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(cargo metadata --locked --format-version 1 --no-deps |
+            jq -er '.packages[] | select(.name == "intesomnia") | .version')
+          [[ "$TAG" == "v$version" ]] || { echo "Tag $TAG does not match version $version"; exit 1; }
       - name: Test
         run: cargo test --locked
       - name: Build, package and verify
@@ -55,3 +73,25 @@ jobs:
             dist/${{ steps.package.outputs.archive }}.sha256
           if-no-files-found: error
           compression-level: 0
+
+  # The Mac app on a release is the one ./release.sh signed and notarized; CI
+  # builds are ad hoc signed, so only the Linux packages are attached here.
+  attach:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: "*-linux-*"
+          path: dist
+          merge-multiple: true
+      - name: Attach the Linux packages to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          ls -l dist
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

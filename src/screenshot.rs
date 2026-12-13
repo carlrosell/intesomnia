@@ -8,7 +8,8 @@
 //! Set `INTESOMNIA_SCREENSHOT_SEND=1` to send the selected request first, so
 //! the capture shows its response, and `INTESOMNIA_SCREENSHOT_DELAY_MS` to
 //! wait longer before capturing (default 1200), and
-//! `INTESOMNIA_SCREENSHOT_DIALOG=agents` to capture the Connect agent dialog. The app quits after writing
+//! `INTESOMNIA_SCREENSHOT_DIALOG=agents|update` to capture the Connect agent
+//! or Software update dialog. The app quits after writing
 //! the PNG.
 
 use std::time::Duration;
@@ -26,7 +27,7 @@ pub fn schedule(window: AnyWindowHandle, view: Entity<AppView>, cx: &mut App) {
         .ok()
         .and_then(|ms| ms.parse().ok())
         .unwrap_or(1200);
-    let agents_dialog = std::env::var("INTESOMNIA_SCREENSHOT_DIALOG").as_deref() == Ok("agents");
+    let dialog = std::env::var("INTESOMNIA_SCREENSHOT_DIALOG").ok();
     cx.spawn(async move |cx| {
         let executor = cx.background_executor().clone();
         let timer = |ms| executor.timer(Duration::from_millis(ms));
@@ -39,10 +40,10 @@ pub fn schedule(window: AnyWindowHandle, view: Entity<AppView>, cx: &mut App) {
                 .ok();
             timer(4000).await;
         }
-        if agents_dialog {
+        if let Some(dialog) = dialog {
             window
                 .update(cx, |_, window, cx| {
-                    view.update(cx, |view, cx| view.open_agents(window, cx));
+                    view.update(cx, |view, cx| view.open_dialog(&dialog, window, cx));
                     // Start the dialog's open animation, then let it finish.
                     window.draw(cx).clear(cx);
                 })

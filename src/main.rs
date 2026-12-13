@@ -12,6 +12,7 @@ mod params;
 mod screenshot;
 mod store;
 mod ui;
+mod update;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::ShowCompletions;
@@ -21,8 +22,8 @@ use gpui_kit::{
 };
 
 use ui::app::{
-    self, AppView, CopyAsCurl, DeleteRequest, DuplicateRequest, FocusUrl, ImportCurl,
-    NewGraphQlRequest, NewRequest, OpenEnvironment, PasteCurl, ToggleTheme,
+    self, AppView, CheckForUpdates, CopyAsCurl, DeleteRequest, DuplicateRequest, FocusUrl,
+    ImportCurl, NewGraphQlRequest, NewRequest, OpenEnvironment, PasteCurl, ToggleTheme,
 };
 use ui::request_editor::{self, SendRequest};
 
@@ -69,7 +70,11 @@ fn set_menus(cx: &mut App) {
     cx.set_menus(vec![
         Menu {
             name: "Intesomnia".into(),
-            items: vec![MenuItem::action("Quit Intesomnia", Quit)],
+            items: vec![
+                MenuItem::action("Check for Updates…", CheckForUpdates),
+                MenuItem::separator(),
+                MenuItem::action("Quit Intesomnia", Quit),
+            ],
             disabled: false,
         },
         Menu {

@@ -5,6 +5,7 @@ pub mod kv_editor;
 pub mod request_editor;
 pub mod response_panel;
 pub mod schema_docs;
+pub mod updates;
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeRegistry};
 use gpui_kit::{

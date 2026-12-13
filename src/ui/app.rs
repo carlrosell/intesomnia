@@ -31,6 +31,7 @@ use super::kv_editor::{KvEditor, KvEditorEvent};
 use super::request_editor::{RequestEditor, RequestEditorEvent};
 use super::response_panel::{ResponsePanel, ResponseStatus};
 use super::schema_docs::{SchemaDocs, SchemaDocsEvent, SchemaState};
+use super::updates::{self, Updates};
 use super::{faint, gold, key_cap, method_label, mod_key, raised};
 use crate::curl;
 use crate::graphql::{Schema, introspection_request};
@@ -53,6 +54,7 @@ actions!(
         DeleteRequest,
         CopyAsCurl,
         FocusUrl,
+        CheckForUpdates,
     ]
 );
 
@@ -73,6 +75,7 @@ pub struct AppView {
     filter: Entity<InputState>,
     filter_text: String,
     environment: Entity<KvEditor>,
+    updates: Entity<Updates>,
     save_task: Option<Task<()>>,
     editor_subscription: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
@@ -113,7 +116,10 @@ impl AppView {
             .equals_separator()
         });
 
+        let updates = cx.new(Updates::new);
+
         let subscriptions = vec![
+            cx.observe(&updates, |_, _, cx| cx.notify()),
             cx.subscribe(&filter, |this, state, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.filter_text = state.read(cx).value().to_string();
@@ -156,6 +162,7 @@ impl AppView {
             filter,
             filter_text: String::new(),
             environment,
+            updates,
             save_task: None,
             editor_subscription: None,
             _subscriptions: subscriptions,
@@ -424,10 +431,14 @@ impl AppView {
         Ok(self.workspace.clone())
     }
 
-    /// Opens the Connect agent dialog, for the offscreen screenshot mode.
+    /// Opens a dialog by name, for the offscreen screenshot mode.
     #[cfg(feature = "screenshot")]
-    pub fn open_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_agents_dialog(window, cx);
+    pub fn open_dialog(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        match name {
+            "agents" => self.open_agents_dialog(window, cx),
+            "update" => self.open_updates(false, window, cx),
+            other => eprintln!("intesomnia: unknown dialog {other}"),
+        }
     }
 
     fn fetch_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -684,6 +695,25 @@ impl AppView {
         }
     }
 
+    fn on_check_for_updates(
+        &mut self,
+        _: &CheckForUpdates,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_updates(true, window, cx);
+    }
+
+    /// Show the Software update dialog, checking first when `check` is set
+    /// and no update is already on offer.
+    fn open_updates(&mut self, check: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if check && self.updates.read(cx).pending().is_none() {
+            self.updates
+                .update(cx, |updates, cx| updates.check(true, cx));
+        }
+        updates::open_dialog(self.updates.clone(), window, cx);
+    }
+
     fn on_focus_url(&mut self, _: &FocusUrl, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = &self.editor {
             editor.update(cx, |editor, cx| editor.focus_url(window, cx));
@@ -901,6 +931,17 @@ impl AppView {
                     .px_2()
                     .items_center()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(self.updates.read(cx).pending().map(|release| {
+                        Button::new("title-update")
+                            .icon(IconName::ArrowDown)
+                            .label(format!("Update to {}", release.version))
+                            .primary()
+                            .xsmall()
+                            .mr_1()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_updates(false, window, cx)
+                            }))
+                    }))
                     .child(
                         Button::new("title-import")
                             .icon(IconName::Inbox)
@@ -1192,6 +1233,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_copy_as_curl))
             .on_action(cx.listener(Self::on_focus_url))
+            .on_action(cx.listener(Self::on_check_for_updates))
             .size_full()
             .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)

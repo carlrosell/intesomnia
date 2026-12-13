@@ -25,6 +25,29 @@ Rust with [GPUI Kit](https://gpui-kit.com). Runs on macOS and Linux.
 - **Copy as cURL** from the request context menu, to share a request back.
 - Everything is saved automatically.
 - **MCP server**: AI agents can list, edit and send your requests (see below).
+- **Updates**: checks GitHub once a day; installs in place on Mac.
+
+## Download
+
+Get the [latest release](https://github.com/carlrosell/intesomnia/releases/latest).
+
+- **macOS** (Apple Silicon): unzip `Intesomnia-<version>-macos-arm64.zip` and
+  drag **Intesomnia** into Applications. It is signed and notarized, so macOS
+  only asks once to confirm opening an app from the internet.
+- **Linux** (x86_64 and arm64, glibc 2.35 or newer, X11 or Wayland): extract
+  `Intesomnia-<version>-linux-<arch>.tar.gz` and run `./install.sh` inside it,
+  without sudo. `./install.sh --remove` uninstalls; your workspace is kept.
+
+### Updates
+
+Intesomnia checks GitHub for a new release once a day when it starts. When one
+is out, an **Update to X.Y.Z** button appears in the title bar. On a Mac,
+**Install and restart** downloads the update, checks that it is signed by the
+same developer, replaces the app and reopens it with your workspace as it was.
+On Linux, **Download** opens the release page; install it as above.
+**Intesomnia → Check for Updates…** checks now, and the dialog's **Check every
+day** box turns the daily check off. The check only asks GitHub for the latest
+release; nothing about you or your requests is sent.
 
 ## Build and run
 
@@ -56,8 +79,9 @@ one for Intel and AMD). Wayland and X11 are both supported.
 
 The [CI workflow](https://github.com/carlrosell/intesomnia/actions/workflows/ci.yml) tests and packages native
 builds on pull requests, pushes to main and manual runs. Each job uploads
-one archive and its SHA-256 file as an Actions artifact. No tag or release
-is created. Extract the outer Actions download first. From the directory
+one archive and its SHA-256 file as an Actions artifact. When a release is
+published, CI also attaches the Linux packages to it (see
+[Release](#release)). Extract the outer Actions download first. From the directory
 containing the archive, run `shasum -a 256 -c *.sha256` to check the download.
 
 - **macOS** — Unzip `Intesomnia-<version>-macos-<arch>.zip` and drag
@@ -101,6 +125,23 @@ SIGN_IDENTITY="Developer ID Application: Example (TEAMID)" \
 The script verifies the extracted app with `codesign` and, for notarized
 builds, checks the ticket and Gatekeeper assessment. No signing credentials
 are needed in CI.
+
+### Release
+
+Releases are cut from an Apple Silicon Mac, because the Mac app must carry the
+Developer ID signature that in-app updates check for.
+
+1. Create a notarytool profile once:
+   `xcrun notarytool store-credentials intesomnia --apple-id <email> --team-id 8JSX675783`
+2. Bump `version` in `Cargo.toml`, run `cargo check` to update `Cargo.lock`, and
+   merge it to main as `chore: release X.Y.Z`.
+3. On an up-to-date, clean `main`, write the release notes to a file and run
+   `./release.sh notes.md`.
+
+The script builds, signs, notarizes and staples the app, tags `vX.Y.Z` and
+creates the GitHub release with the Mac zip. Publishing the release starts CI,
+which builds the Linux packages from the tag and attaches them. Installed Macs
+offer the update at their next daily check.
 
 ## Use from AI agents (MCP)
 
@@ -180,9 +221,15 @@ INTESOMNIA_SCREENSHOT=out.png cargo run --release --features screenshot
 ```
 
 Add `INTESOMNIA_SCREENSHOT_SEND=1` to send the selected request first,
-`INTESOMNIA_SCREENSHOT_DELAY_MS` to wait longer before capturing, and set
+`INTESOMNIA_SCREENSHOT_DELAY_MS` to wait longer before capturing,
+`INTESOMNIA_SCREENSHOT_DIALOG=agents|update` to open a dialog, and set
 `INTESOMNIA_DATA_DIR` to a scratch directory to keep your own workspace out of
 it.
 
 Bundled fonts in `assets/fonts` (Instrument Sans, IBM Plex Sans, Lilex) are
 licensed under the SIL Open Font License; see the license files next to them.
+
+To test updates without publishing anything, point the app at a local release
+file: `INTESOMNIA_UPDATE_URL=file:///path/latest.json` (which also allows
+`file://` asset URLs), `INTESOMNIA_TEST_VERSION=0.0.1` to look older, and
+`INTESOMNIA_TEST_UPDATE=check|manual|install` to check, or install, at launch.
