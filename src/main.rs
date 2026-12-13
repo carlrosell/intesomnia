@@ -4,16 +4,20 @@ extern crate gpui_kit as gpui;
 mod curl;
 mod graphql;
 mod http;
+mod mcp;
 mod model;
+mod ops;
 mod params;
+#[cfg(feature = "screenshot")]
+mod screenshot;
 mod store;
 mod ui;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::component::input::ShowCompletions;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Focusable as _, KeyBinding, Menu, MenuItem, TaskExt as _,
-    WindowBounds, WindowOptions, actions, px, size,
+    App, AppContext as _, Bounds, Focusable as _, KeyBinding, Menu, MenuItem, WindowBounds,
+    WindowOptions, actions, px, size,
 };
 
 use ui::app::{
@@ -96,16 +100,13 @@ fn set_menus(cx: &mut App) {
 
 /// GPUI's last-resort fonts (`.ZedSans`, `.ZedMono`) resolve to IBM Plex Sans
 /// and Lilex, which most Linux systems do not ship. Without any of its
-/// fallbacks GPUI panics on the first text it lays out, so bundle both: the
-/// system's own fonts are still preferred whenever they are installed.
+/// fallbacks GPUI panics on the first text it lays out. Lilex is always
+/// registered with the theme fonts; IBM Plex Sans is only needed here.
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn register_fallback_fonts(cx: &mut App) {
-    let fonts = vec![
-        std::borrow::Cow::Borrowed(
-            include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf").as_slice(),
-        ),
-        std::borrow::Cow::Borrowed(include_bytes!("../assets/fonts/Lilex-Regular.ttf").as_slice()),
-    ];
+    let fonts = vec![std::borrow::Cow::Borrowed(
+        include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf").as_slice(),
+    )];
     if let Err(err) = cx.text_system().add_fonts(fonts) {
         eprintln!("intesomnia: could not register fallback fonts: {err:#}");
     }
@@ -114,12 +115,55 @@ fn register_fallback_fonts(cx: &mut App) {
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn register_fallback_fonts(_: &mut App) {}
 
+/// Serve changes from the MCP server (`intesomnia mcp`) through the window,
+/// so agents and the app never overwrite each other's edits.
+fn serve_ops(window: gpui_kit::AnyWindowHandle, view: gpui_kit::Entity<AppView>, cx: &mut App) {
+    let incoming = match ops::listen() {
+        Ok(incoming) => incoming,
+        Err(err) => {
+            eprintln!("intesomnia: MCP changes will not show live: {err:#}");
+            return;
+        }
+    };
+    cx.spawn(async move |cx| {
+        while let Ok((op, reply)) = incoming.recv().await {
+            let result = window
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| view.apply_external(op, window, cx))
+                })
+                .map_err(|err| err.to_string())
+                .and_then(|result| result.map_err(|err| format!("{err:#}")));
+            reply.send(result).ok();
+        }
+    })
+    .detach();
+}
+
 fn main() {
+    match std::env::args().nth(1).as_deref() {
+        Some("mcp") => {
+            if let Err(err) = mcp::run() {
+                eprintln!("intesomnia mcp: {err:#}");
+                std::process::exit(1);
+            }
+            return;
+        }
+        Some("--help" | "-h" | "help") => {
+            println!(
+                "Intesomnia {}\n\nUsage:\n  intesomnia        Open the app\n  intesomnia mcp    Run the MCP server on stdio, for AI agents",
+                env!("CARGO_PKG_VERSION")
+            );
+            return;
+        }
+        _ => {}
+    }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             register_fallback_fonts(cx);
+            ui::register_fonts(cx);
             gpui_kit::init(cx);
+            ui::install_theme(cx);
             ui::highlight::register_languages();
             bind_keys(cx);
             set_menus(cx);
@@ -148,7 +192,7 @@ fn main() {
                 app_id: Some("intesomnia".into()),
                 ..TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let opened = gpui_kit::open_window(options, cx, |window, cx| {
                 let view = cx.new(|cx| AppView::new(window, cx));
                 let focus = view.focus_handle(cx);
                 window.defer(cx, move |window, cx| {
@@ -157,7 +201,15 @@ fn main() {
                     }
                 });
                 view
+            });
+            cx.spawn(async move |cx| match opened.await {
+                Ok((window, view)) => cx.update(|cx| {
+                    serve_ops(window, view.clone(), cx);
+                    #[cfg(feature = "screenshot")]
+                    screenshot::schedule(window, view, cx);
+                }),
+                Err(err) => eprintln!("intesomnia: could not open the window: {err:#}"),
             })
-            .detach_and_log_err(cx);
+            .detach();
         });
 }

@@ -36,13 +36,13 @@ tar -xzf "$work/$base.tar.gz" -C "$work/test"
     echo keep > "$workspace"
     ./install.sh
     ./install.sh
-    [[ -x "$bin" && -s "$icon" && -s "$docs/LICENSE-IBMPlexSans.txt" && -s "$docs/LICENSE-Lilex.txt" ]]
+    [[ -x "$bin" && -s "$icon" && -s "$docs/LICENSE-IBMPlexSans.txt" && -s "$docs/LICENSE-InstrumentSans.txt" && -s "$docs/LICENSE-Lilex.txt" ]]
     desktop-file-validate "$entry"
     grep -Fxq "Exec=\"$bin\"" "$entry"
     libs=$(LC_ALL=C ldd "$bin")
     [[ "$libs" != *"not found"* ]] || die "$libs"
     ./install.sh --remove
-    [[ ! -e "$bin" && ! -e "$entry" && ! -e "$icon" && ! -e "$docs/LICENSE-Lilex.txt" && ! -e "$docs/LICENSE-IBMPlexSans.txt" ]]
+    [[ ! -e "$bin" && ! -e "$entry" && ! -e "$icon" && ! -e "$docs/LICENSE-Lilex.txt" && ! -e "$docs/LICENSE-IBMPlexSans.txt" && ! -e "$docs/LICENSE-InstrumentSans.txt" ]]
     grep -Fxq keep "$workspace"
 )
 finish "$base.tar.gz"

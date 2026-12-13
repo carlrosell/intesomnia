@@ -6,15 +6,18 @@ use anyhow::{Context as _, Result};
 
 use crate::model::Workspace;
 
-/// `~/.local/share/intesomnia/workspace.json` on Linux,
-/// `~/Library/Application Support/intesomnia/workspace.json` on macOS.
+/// `~/.local/share/intesomnia` on Linux,
+/// `~/Library/Application Support/intesomnia` on macOS.
 /// `INTESOMNIA_DATA_DIR` overrides the directory.
-pub fn workspace_path() -> PathBuf {
-    let dir = std::env::var_os("INTESOMNIA_DATA_DIR")
+pub fn data_dir() -> PathBuf {
+    std::env::var_os("INTESOMNIA_DATA_DIR")
         .map(PathBuf::from)
         .or_else(|| dirs::data_dir().map(|d| d.join("intesomnia")))
-        .unwrap_or_else(|| PathBuf::from(".intesomnia"));
-    dir.join("workspace.json")
+        .unwrap_or_else(|| PathBuf::from(".intesomnia"))
+}
+
+pub fn workspace_path() -> PathBuf {
+    data_dir().join("workspace.json")
 }
 
 pub fn load() -> Workspace {

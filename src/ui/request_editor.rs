@@ -16,13 +16,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Styled as _,
-    Subscription, Window, actions, div, prelude::FluentBuilder as _, px, relative,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    Styled as _, Subscription, Window, actions, div, prelude::FluentBuilder as _, px, relative,
 };
 
 use super::completion::{GraphQlCompletions, SchemaSlot};
 use super::kv_editor::{KvEditor, KvEditorEvent};
-use super::method_color;
+use super::{gold, graphql_color, method_color};
 use crate::curl::looks_like_curl;
 use crate::graphql::operation_names;
 use crate::model::{AuthKind, BodyKind, METHODS, Request, RequestKind};
@@ -399,16 +399,21 @@ impl RequestEditor {
         cx.emit(RequestEditorEvent::Send);
     }
 
-    fn render_url_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_url_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let method = self.request.method.clone();
         let is_graphql = self.request.kind == RequestKind::GraphQl;
         let weak = cx.entity().downgrade();
+        let focused = self.url.read(cx).focus_handle(cx).is_focused(window);
+        let theme = cx.theme();
+        let mono = theme.mono_font_family.clone();
 
         let method_button = Button::new("method")
             .label(method.clone())
             .text_color(method_color(&method, cx))
-            .outline()
+            .font_family(mono.clone())
+            .font_weight(FontWeight::MEDIUM)
+            .ghost()
             .small()
             .dropdown_caret(true)
             .dropdown_menu(move |menu, window, _| {
@@ -421,16 +426,25 @@ impl RequestEditor {
                 menu
             });
 
-        h_flex()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .child(method_button)
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(Input::new(&self.url).small().on_paste(
+        div().px_3().pt_1().pb_3().child(
+            h_flex()
+                .h(px(40.))
+                .pl_1()
+                .pr_1()
+                .gap_1()
+                .items_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(if focused {
+                    gold(cx).opacity(0.6)
+                } else {
+                    theme.input
+                })
+                .bg(theme.input_background())
+                .child(method_button)
+                .child(div().w(px(1.)).h(px(18.)).bg(theme.border))
+                .child(div().flex_1().min_w_0().font_family(mono).child(
+                    Input::new(&self.url).small().appearance(false).on_paste(
                         move |item: &ClipboardItem, _, cx| {
                             let Some(text) = item.text() else {
                                 return false;
@@ -441,37 +455,38 @@ impl RequestEditor {
                             weak.update(cx, |_, cx| cx.emit(RequestEditorEvent::ImportCurl(text)))
                                 .is_ok()
                         },
-                    )),
-            )
-            .when(is_graphql, |this| {
-                this.child(
-                    Button::new("docs")
-                        .icon(IconName::BookOpen)
-                        .label("Docs")
+                    ),
+                ))
+                .when(is_graphql, |this| {
+                    this.child(
+                        Button::new("docs")
+                            .icon(IconName::BookOpen)
+                            .label("Docs")
+                            .small()
+                            .ghost()
+                            .toggled(self.docs_open)
+                            .tooltip("Schema documentation")
+                            .on_click(
+                                cx.listener(|_, _, _, cx| cx.emit(RequestEditorEvent::ToggleDocs)),
+                            ),
+                    )
+                })
+                .child(if self.sending {
+                    Button::new("cancel")
+                        .label("Cancel")
                         .small()
-                        .outline()
-                        .toggled(self.docs_open)
-                        .tooltip("Schema documentation")
-                        .on_click(
-                            cx.listener(|_, _, _, cx| cx.emit(RequestEditorEvent::ToggleDocs)),
-                        ),
-                )
-            })
-            .child(if self.sending {
-                Button::new("cancel")
-                    .label("Cancel")
-                    .small()
-                    .danger()
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(RequestEditorEvent::Cancel)))
-            } else {
-                Button::new("send")
-                    .label("Send")
-                    .icon(IconName::ArrowRight)
-                    .small()
-                    .primary()
-                    .tooltip_with_action("Send request", &SendRequest, Some(CONTEXT))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(RequestEditorEvent::Send)))
-            })
+                        .danger()
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(RequestEditorEvent::Cancel)))
+                } else {
+                    Button::new("send")
+                        .label("Send")
+                        .small()
+                        .primary()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .tooltip_with_action("Send request", &SendRequest, Some(CONTEXT))
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(RequestEditorEvent::Send)))
+                }),
+        )
     }
 
     fn tabs(&self) -> Vec<RequestTab> {
@@ -502,14 +517,14 @@ impl RequestEditor {
             .into(),
             RequestTab::Body => match self.request.body.kind {
                 BodyKind::None => "Body".into(),
-                kind => format!("Body · {}", kind.label()).into(),
+                kind => format!("Body ({})", kind.label()).into(),
             },
             RequestTab::Headers => {
                 format!("Headers{}", count(self.headers.read(cx).enabled_count(cx))).into()
             }
             RequestTab::Auth => match self.request.auth.kind {
                 AuthKind::None => "Auth".into(),
-                kind => format!("Auth · {}", kind.label()).into(),
+                kind => format!("Auth ({})", kind.label()).into(),
             },
             RequestTab::Query => "Query".into(),
         }
@@ -644,7 +659,7 @@ impl RequestEditor {
         let label = |text: &'static str, cx: &Context<Self>| {
             div()
                 .text_xs()
-                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(cx.theme().muted_foreground)
                 .child(text)
         };
@@ -656,7 +671,7 @@ impl RequestEditor {
                         .gap_1()
                         .pb_2()
                         .child(
-                            h_flex().justify_between().child(label("QUERY", cx)).child(
+                            h_flex().justify_end().child(
                                 div()
                                     .text_xs()
                                     .text_color(cx.theme().muted_foreground)
@@ -687,7 +702,7 @@ impl RequestEditor {
                         .child(
                             h_flex()
                                 .justify_between()
-                                .child(label("VARIABLES", cx))
+                                .child(label("Variables", cx))
                                 .child(
                                     Button::new("format-vars")
                                         .label("Format")
@@ -711,7 +726,7 @@ impl RequestEditor {
 }
 
 impl Render for RequestEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tabs = self.tabs();
         if !tabs.contains(&self.tab) {
             self.tab = tabs[0];
@@ -751,6 +766,7 @@ impl Render for RequestEditor {
             RequestTab::Query => self.render_graphql(cx).into_any_element(),
         };
 
+        let is_graphql = self.request.kind == RequestKind::GraphQl;
         v_flex()
             .id("request-editor")
             .key_context(CONTEXT)
@@ -761,32 +777,35 @@ impl Render for RequestEditor {
             .child(
                 h_flex()
                     .px_3()
-                    .pt_2()
+                    .pt_3()
                     .gap_2()
                     .items_center()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(gpui_kit::FontWeight::BOLD)
-                            .text_color(if self.request.kind == RequestKind::GraphQl {
-                                cx.theme().magenta
-                            } else {
-                                cx.theme().muted_foreground
-                            })
-                            .child(if self.request.kind == RequestKind::GraphQl {
-                                "GRAPHQL"
-                            } else {
-                                "HTTP"
-                            }),
-                    )
-                    .child(
-                        div()
                             .flex_1()
-                            .child(Input::new(&self.name).small().appearance(false)),
-                    ),
+                            .min_w_0()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(Input::new(&self.name).appearance(false)),
+                    )
+                    .when(is_graphql, |this| {
+                        let color = graphql_color(cx);
+                        this.child(
+                            div()
+                                .flex_shrink_0()
+                                .px_1p5()
+                                .py_0p5()
+                                .rounded(px(4.))
+                                .bg(color.opacity(0.12))
+                                .text_color(color)
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("GraphQL"),
+                        )
+                    }),
             )
-            .child(self.render_url_bar(cx))
+            .child(self.render_url_bar(window, cx))
             .child(div().px_3().child(tab_bar))
-            .child(div().flex_1().min_h_0().p_3().child(content))
+            .child(div().flex_1().min_h_0().px_3().pt_3().pb_3().child(content))
     }
 }

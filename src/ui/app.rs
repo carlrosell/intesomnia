@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _, Theme, ThemeMode, TitleBar, WindowExt as _,
     button::{Button, ButtonVariants as _},
     h_flex, h_resizable,
     input::{Editor, EditorState, Input, InputEvent, InputState},
@@ -19,23 +19,24 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, actions, div,
-    prelude::FluentBuilder as _, px, relative,
+    AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontFeatures,
+    FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render,
+    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window,
+    actions, div, prelude::FluentBuilder as _, px, relative,
 };
 use uuid::Uuid;
 
 use super::completion::SchemaSlot;
 use super::kv_editor::{KvEditor, KvEditorEvent};
-use super::method_label;
 use super::request_editor::{RequestEditor, RequestEditorEvent};
 use super::response_panel::{ResponsePanel, ResponseStatus};
 use super::schema_docs::{SchemaDocs, SchemaDocsEvent, SchemaState};
+use super::{faint, gold, key_cap, method_label, mod_key, raised};
 use crate::curl;
-use crate::graphql::{INTROSPECTION_QUERY, Schema};
+use crate::graphql::{Schema, introspection_request};
 use crate::http;
-use crate::model::{GraphQlPayload, Request, RequestKind, Workspace};
+use crate::model::{Request, RequestKind, Workspace};
+use crate::ops::{self, Op};
 use crate::params::interpolate;
 use crate::store;
 
@@ -132,6 +133,7 @@ impl AppView {
                 },
             ),
             cx.on_app_quit(|this, _| {
+                ops::remove_socket();
                 if let Err(err) = store::save(&this.workspace) {
                     eprintln!("intesomnia: failed to save workspace: {err:#}");
                 }
@@ -372,6 +374,62 @@ impl AppView {
         .detach();
     }
 
+    /// Sends the selected request, for the offscreen screenshot mode.
+    #[cfg(feature = "screenshot")]
+    pub fn send_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.send(window, cx);
+    }
+
+    /// Apply a change from the MCP server, so an agent's edits show up here
+    /// and are saved with everything else. Returns the resulting workspace.
+    pub fn apply_external(
+        &mut self,
+        op: Op,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Workspace> {
+        match op {
+            Op::Snapshot => return Ok(self.workspace.clone()),
+            Op::PutRequest { request } => {
+                let id = request.id;
+                let added = self.workspace.request(id).is_none();
+                let name = request.name.clone();
+                ops::apply(&mut self.workspace, Op::PutRequest { request })?;
+                // Rebuild the editor when it shows this request, so it shows
+                // the new version.
+                if self.selected_id() == Some(id) || self.editor.is_none() {
+                    self.select(id, window, cx);
+                }
+                if added {
+                    window.push_notification(
+                        Notification::info(format!("An agent added “{name}”")),
+                        cx,
+                    );
+                }
+            }
+            Op::DeleteRequest { id } => {
+                if self.workspace.request(id).is_none() {
+                    anyhow::bail!("No request with id {id}");
+                }
+                self.delete_request(id, window, cx);
+            }
+            Op::SetEnvironment { environment } => {
+                self.workspace.environment = environment.clone();
+                self.environment
+                    .update(cx, |editor, cx| editor.set_items(&environment, window, cx));
+            }
+        }
+        self.schedule_save(cx);
+        cx.notify();
+        Ok(self.workspace.clone())
+    }
+
+    /// Opens the Connect agent dialog, for the offscreen screenshot mode.
+    #[cfg(feature = "screenshot")]
+    pub fn open_agents(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_agents_dialog(window, cx);
+    }
+
     fn fetch_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request) = self.current_request().cloned() else {
             return;
@@ -380,13 +438,7 @@ impl AppView {
             return;
         }
         let key = self.schema_key(&request);
-        let mut introspection = request.clone();
-        introspection.method = "POST".into();
-        introspection.graphql = GraphQlPayload {
-            query: INTROSPECTION_QUERY.into(),
-            variables: "{}".into(),
-            operation_name: "IntrospectionQuery".into(),
-        };
+        let introspection = introspection_request(&request);
         let prepared = match http::prepare(&introspection, &self.workspace.environment) {
             Ok(prepared) => prepared,
             Err(err) => {
@@ -738,6 +790,81 @@ impl AppView {
         });
     }
 
+    fn open_agents_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let exe = std::env::current_exe()
+            .and_then(|exe| exe.canonicalize())
+            .unwrap_or_else(|_| "intesomnia".into());
+        let dev_build = exe.components().any(|c| c.as_os_str() == "target");
+        let prompt: SharedString = crate::mcp::setup_prompt(&exe).into();
+        let copied = Rc::new(std::cell::Cell::new(false));
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let copy = {
+                let prompt = prompt.clone();
+                let copied = copied.clone();
+                move |_: &gpui_kit::ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(prompt.to_string()));
+                    copied.set(true);
+                    window.refresh();
+                }
+            };
+            let is_copied = copied.get();
+            dialog
+                .title("Connect an AI agent")
+                .w(px(680.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Paste this prompt into Claude Code, Codex, Cursor or any agent that supports MCP. It sets up Intesomnia so the agent can list, edit and send your requests. Changes it makes show up here live."),
+                        )
+                        .child(
+                            div()
+                                .id("agents-prompt")
+                                .max_h(px(400.))
+                                .overflow_y_scrollbar()
+                                .p_3()
+                                .rounded(cx.theme().radius)
+                                .border_1()
+                                .border_color(cx.theme().border)
+                                .bg(raised(cx))
+                                .font_family(cx.theme().mono_font_family.clone())
+                                .text_size(px(12.))
+                                .line_height(px(18.))
+                                .text_color(cx.theme().foreground)
+                                .child(prompt.clone()),
+                        )
+                        .when(dev_build, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(faint(cx))
+                                    .child("This prompt points at a development build. For a path that survives cargo clean, run `cargo install --path .` and copy the prompt from the installed app."),
+                            )
+                        }),
+                )
+                .footer(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            Button::new("agents-close")
+                                .label("Close")
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("agents-copy")
+                                .icon(if is_copied { IconName::Check } else { IconName::Copy })
+                                .label(if is_copied { "Copied" } else { "Copy setup prompt" })
+                                .primary()
+                                .on_click(copy),
+                        ),
+                )
+        });
+    }
+
     // --- rendering ---------------------------------------------------------
 
     fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -749,21 +876,22 @@ impl AppView {
                     .items_center()
                     .child(
                         div()
-                            .size_5()
+                            .size(px(18.))
                             .rounded(px(5.))
-                            .bg(gpui_kit::rgb(0xea580c))
+                            .bg(gold(cx))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(gpui_kit::white())
-                            .child("I"),
+                            .child(
+                                Icon::new(IconName::Moon)
+                                    .size(px(11.))
+                                    .text_color(gpui_kit::rgb(0x1A1404)),
+                            ),
                     )
                     .child(
                         div()
                             .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child("Intesomnia"),
                     ),
             )
@@ -781,6 +909,16 @@ impl AppView {
                             .small()
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_import_dialog(window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("title-agents")
+                            .icon(IconName::Bot)
+                            .label("Connect agent")
+                            .ghost()
+                            .small()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_agents_dialog(window, cx)
                             })),
                     )
                     .child(
@@ -864,9 +1002,9 @@ impl AppView {
                 let view = cx.entity();
                 div()
                     .id(SharedString::from(format!("req-{id}")))
-                    .mx_1()
+                    .mx_2()
                     .px_2()
-                    .py_1()
+                    .py(px(5.))
                     .rounded(cx.theme().radius)
                     .cursor_pointer()
                     .when(is_selected, |this| {
@@ -874,7 +1012,7 @@ impl AppView {
                             .text_color(cx.theme().sidebar_accent_foreground)
                     })
                     .when(!is_selected, |this| {
-                        this.hover(|s| s.bg(cx.theme().sidebar_accent.opacity(0.5)))
+                        this.hover(|s| s.bg(cx.theme().sidebar_accent.opacity(0.55)))
                     })
                     .child(
                         h_flex()
@@ -882,10 +1020,11 @@ impl AppView {
                             .items_center()
                             .child(
                                 div()
-                                    .w(px(44.))
+                                    .w(px(36.))
                                     .flex_shrink_0()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(color)
                                     .child(label),
                             )
@@ -953,25 +1092,27 @@ impl AppView {
             .text_color(cx.theme().sidebar_foreground)
             .child(
                 h_flex()
-                    .px_3()
-                    .pt_3()
+                    .pl_4()
+                    .pr_2()
+                    .pt_2()
                     .pb_2()
                     .justify_between()
                     .items_center()
                     .child(
                         div()
-                            .text_xs()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(cx.theme().muted_foreground)
-                            .child("REQUESTS"),
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Requests"),
                     )
                     .child(new_menu),
             )
             .child(
-                div()
-                    .px_2()
-                    .pb_2()
-                    .child(Input::new(&self.filter).small().cleanable(true)),
+                div().px_3().pb_2().child(
+                    Input::new(&self.filter)
+                        .small()
+                        .prefix(Icon::new(IconName::Search).small().text_color(faint(cx)))
+                        .cleanable(true),
+                ),
             )
             .child(
                 div()
@@ -982,21 +1123,15 @@ impl AppView {
                     .child(v_flex().gap_0p5().pb_2().children(rows)),
             )
             .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .border_t_1()
-                    .border_color(cx.theme().sidebar_border)
+                h_flex()
+                    .px_4()
+                    .py_3()
+                    .gap_2()
+                    .items_center()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(format!(
-                        "{} to paste a curl command",
-                        if cfg!(target_os = "macos") {
-                            "⌘V"
-                        } else {
-                            "Ctrl+V"
-                        }
-                    )),
+                    .child(key_cap(format!("{}V", mod_key()), cx))
+                    .child("New request from a copied curl"),
             )
     }
 }
@@ -1009,9 +1144,24 @@ impl Render for AppView {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .gap_2()
-                .text_color(cx.theme().muted_foreground)
-                .child("No request selected")
+                .gap_3()
+                .child(
+                    v_flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("No request open"),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Create one, or paste a curl command."),
+                        ),
+                )
                 .child(
                     Button::new("empty-new")
                         .label("New request")
@@ -1043,36 +1193,67 @@ impl Render for AppView {
             .on_action(cx.listener(Self::on_copy_as_curl))
             .on_action(cx.listener(Self::on_focus_url))
             .size_full()
-            .bg(cx.theme().background)
+            .bg(cx.theme().sidebar)
             .text_color(cx.theme().foreground)
+            // Lilex sets `://` apart as a ligature, which reads as a typo in
+            // URLs; plain glyphs everywhere keep addresses exact.
+            .font_features(FontFeatures::disable_ligatures())
             .child(self.render_title_bar(cx))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(
-                        div().flex_1().min_w_0().h_full().child(
-                            h_resizable("main-split")
-                                .child(
-                                    resizable_panel()
-                                        .size(px(250.))
-                                        .child(self.render_sidebar(cx)),
-                                )
-                                .child(resizable_panel().size(px(560.)).child(editor))
-                                .child(resizable_panel().child(self.response.clone())),
-                        ),
-                    )
-                    .when(show_docs, |this| {
-                        this.child(
-                            div()
-                                .w(px(360.))
-                                .h_full()
-                                .flex_shrink_0()
-                                .border_l_1()
-                                .border_color(cx.theme().border)
-                                .child(self.docs.clone()),
+                div().flex_1().min_h_0().child(
+                    h_resizable("main-split")
+                        // The canvas edge already separates the two, so the
+                        // sidebar handle paints no hairline of its own.
+                        .with_handle_appearance(Rc::new(|_, _, _| {
+                            Some(div().w(px(1.)).h_full().into_any_element())
+                        }))
+                        .child(
+                            resizable_panel()
+                                .size(px(248.))
+                                .child(self.render_sidebar(cx)),
                         )
-                    }),
+                        .child(
+                            resizable_panel().child(
+                                // The work area floats on the window as one
+                                // inset canvas; the sidebar and title bar are
+                                // the frame around it.
+                                div().size_full().pr_2().pb_2().child(
+                                    h_flex()
+                                        .size_full()
+                                        .rounded(cx.theme().radius_lg)
+                                        .border_1()
+                                        .border_color(cx.theme().border)
+                                        .bg(cx.theme().background)
+                                        .overflow_hidden()
+                                        .child(
+                                            div().flex_1().min_w_0().h_full().child(
+                                                h_resizable("work-split")
+                                                    .child(
+                                                        resizable_panel()
+                                                            .size(px(560.))
+                                                            .child(editor),
+                                                    )
+                                                    .child(
+                                                        resizable_panel()
+                                                            .child(self.response.clone()),
+                                                    ),
+                                            ),
+                                        )
+                                        .when(show_docs, |this| {
+                                            this.child(
+                                                div()
+                                                    .w(px(360.))
+                                                    .h_full()
+                                                    .flex_shrink_0()
+                                                    .border_l_1()
+                                                    .border_color(cx.theme().border)
+                                                    .child(self.docs.clone()),
+                                            )
+                                        }),
+                                ),
+                            ),
+                        ),
+                ),
             )
     }
 }

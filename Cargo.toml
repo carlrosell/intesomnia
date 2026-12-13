@@ -20,6 +20,12 @@ tree-sitter-graphql = "0.1"
 lsp-types = { version = "0.97", features = ["proposed"] }
 dirs = "6"
 uuid = { version = "1", features = ["v4", "serde"] }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+async-channel = "2"
+
+[features]
+# Offscreen PNG capture of the window for design review; see src/screenshot.rs.
+screenshot = ["gpui-kit/test-support", "dep:image"]
 
 
 # `cargo install cargo-bundle && cargo bundle --release` builds Intesomnia.app on macOS.

@@ -234,6 +234,20 @@ struct RawSchema {
     types: Vec<TypeDef>,
 }
 
+/// `request` turned into the introspection query for its endpoint, keeping
+/// its URL, headers and auth.
+pub fn introspection_request(request: &crate::model::Request) -> crate::model::Request {
+    let mut introspection = request.clone();
+    introspection.kind = crate::model::RequestKind::GraphQl;
+    introspection.method = "POST".into();
+    introspection.graphql = crate::model::GraphQlPayload {
+        query: INTROSPECTION_QUERY.into(),
+        variables: "{}".into(),
+        operation_name: "IntrospectionQuery".into(),
+    };
+    introspection
+}
+
 #[derive(Clone, Debug)]
 pub struct Schema {
     pub query_type: Option<String>,

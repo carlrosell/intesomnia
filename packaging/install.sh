@@ -10,7 +10,7 @@ docs="$data/doc/intesomnia"
 
 case "${1:-}" in
     --remove)
-        rm -f "$bin" "$entry" "$icon" "$docs/LICENSE-IBMPlexSans.txt" "$docs/LICENSE-Lilex.txt"
+        rm -f "$bin" "$entry" "$icon" "$docs/LICENSE-IBMPlexSans.txt" "$docs/LICENSE-InstrumentSans.txt" "$docs/LICENSE-Lilex.txt"
         echo "Removed Intesomnia. Your workspace was kept."
         exit 0 ;;
     "") ;;
@@ -23,7 +23,7 @@ tmp=$(mktemp "$bin.XXXXXXXX")
 trap 'rm -f "$tmp"' EXIT
 install -m 755 intesomnia "$tmp"
 install -m 644 intesomnia.svg "$icon"
-install -m 644 LICENSE-IBMPlexSans.txt LICENSE-Lilex.txt "$docs/"
+install -m 644 LICENSE-IBMPlexSans.txt LICENSE-InstrumentSans.txt LICENSE-Lilex.txt "$docs/"
 # Quote the absolute path for desktop launchers that do not inherit PATH.
 # Escape field codes and both layers of desktop entry escaping.
 escaped=$(printf '%s' "$bin" | sed 's/\\/\\\\\\\\/g; s/["\x60$]/\\\\&/g; s/%/%%/g')

@@ -24,6 +24,7 @@ Rust with [GPUI Kit](https://gpui-kit.com). Runs on macOS and Linux.
   bodies and auth.
 - **Copy as cURL** from the request context menu, to share a request back.
 - Everything is saved automatically.
+- **MCP server**: AI agents can list, edit and send your requests (see below).
 
 ## Build and run
 
@@ -101,6 +102,44 @@ The script verifies the extracted app with `codesign` and, for notarized
 builds, checks the ticket and Gatekeeper assessment. No signing credentials
 are needed in CI.
 
+## Use from AI agents (MCP)
+
+`intesomnia mcp` runs a [Model Context Protocol](https://modelcontextprotocol.io)
+server on stdio, so any MCP client (Claude Code, Codex, Cursor, Claude
+Desktop, …) can use your workspace. Install the binary once:
+
+```sh
+cargo install --path .   # puts intesomnia in ~/.cargo/bin
+```
+
+The quickest setup: click **Connect agent** in the title bar, then **Copy
+setup prompt**, and paste the prompt into your agent. It registers the server
+itself. Or register it by hand:
+
+```sh
+claude mcp add --scope user intesomnia -- intesomnia mcp   # Claude Code
+codex mcp add intesomnia -- intesomnia mcp                 # Codex
+```
+
+Or add it to any client's JSON config:
+
+```json
+{ "mcpServers": { "intesomnia": { "command": "intesomnia", "args": ["mcp"] } } }
+```
+
+| Tool | What it does |
+| --- | --- |
+| `list_requests`, `get_request` | Read saved requests |
+| `create_request`, `update_request`, `delete_request` | Edit them, from fields or a curl command |
+| `send_request` | Send a saved request, a curl command or a one-off request; returns status, timing, headers and body |
+| `export_curl` | A saved request as a curl command |
+| `get_environment`, `set_environment` | Read and change `{{ variables }}` |
+| `graphql_schema` | Introspect a GraphQL API as SDL, or search its types and fields |
+
+When the app is open, agent changes go through it and appear in the window
+right away (over a socket in the data directory, readable only by you). When
+it is closed, they are written to the workspace file.
+
 ## Shortcuts
 
 <kbd>⌘</kbd> on macOS, <kbd>Ctrl</kbd> on Linux.
@@ -133,5 +172,17 @@ Requests, environment and settings are stored in
 cargo test    # curl parsing, request preparation, GraphQL schema handling
 ```
 
-Bundled fonts in `assets/fonts` (IBM Plex Sans, Lilex) are licensed under the
-SIL Open Font License; see the license files next to them.
+To render the window to a PNG without a visible screen (for design review),
+build with the `screenshot` feature:
+
+```sh
+INTESOMNIA_SCREENSHOT=out.png cargo run --release --features screenshot
+```
+
+Add `INTESOMNIA_SCREENSHOT_SEND=1` to send the selected request first,
+`INTESOMNIA_SCREENSHOT_DELAY_MS` to wait longer before capturing, and set
+`INTESOMNIA_DATA_DIR` to a scratch directory to keep your own workspace out of
+it.
+
+Bundled fonts in `assets/fonts` (Instrument Sans, IBM Plex Sans, Lilex) are
+licensed under the SIL Open Font License; see the license files next to them.
