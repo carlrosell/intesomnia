@@ -371,9 +371,15 @@ pub fn send(prepared: PreparedRequest) -> tokio::task::JoinHandle<Result<HttpRes
     runtime().spawn(execute(prepared))
 }
 
+/// Run `future` on the shared HTTP runtime and wait for it, for callers
+/// outside the UI thread.
+pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
+    runtime().block_on(future)
+}
+
 /// Send `prepared` and wait for the response, for callers outside the UI.
 pub fn send_blocking(prepared: PreparedRequest, timeout: Duration) -> Result<HttpResponse> {
-    runtime().block_on(async move {
+    block_on(async move {
         tokio::time::timeout(timeout, execute(prepared))
             .await
             .map_err(|_| anyhow!("No response within {}", format_duration(timeout)))?
