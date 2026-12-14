@@ -1,5 +1,10 @@
 //! The persisted data model: requests, their parts, and the workspace.
 
+mod folders;
+pub use folders::Folder;
+
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -225,6 +230,11 @@ impl Request {
 pub struct Workspace {
     #[serde(default)]
     pub requests: Vec<Request>,
+    #[serde(default)]
+    pub folders: Vec<Folder>,
+    /// Keep organization independent of request edits and imports.
+    #[serde(default)]
+    pub request_folders: BTreeMap<Uuid, Uuid>,
     /// Variables available as `{{ name }}` in URLs, headers, bodies and auth.
     #[serde(default)]
     pub environment: Vec<KeyValue>,
@@ -264,7 +274,7 @@ impl Workspace {
             requests: vec![get, post, gql],
             environment: vec![KeyValue::new("base_url", "https://httpbin.org")],
             selected,
-            dark_mode: None,
+            ..Self::default()
         }
     }
 
