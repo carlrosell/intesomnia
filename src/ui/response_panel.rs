@@ -1,4 +1,13 @@
-//! The response pane: status line, pretty-printed body and headers.
+//! Response summary, native and static previews, searchable body and headers.
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod document;
+#[cfg(target_os = "linux")]
+mod linux;
+mod preview;
+#[cfg(target_os = "macos")]
+mod webview;
+use preview::{Kind, Prepared};
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,12 +21,13 @@ use gpui_kit::component::{
     scroll::ScrollableElement as _,
     spinner::Spinner,
     tab::{Tab, TabBar},
+    text::{TextView, TextViewState},
     v_flex,
 };
 use gpui_kit::{
-    AppContext as _, ClipboardItem, Context, Entity, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Task, Window, div,
-    prelude::FluentBuilder as _, px, relative,
+    AppContext as _, ClipboardItem, Context, Entity, FontWeight, Image, InteractiveElement as _,
+    IntoElement, ObjectFit, ParentElement as _, Render, SharedString, Styled as _,
+    StyledImage as _, Task, Window, div, img, prelude::FluentBuilder as _, px, relative,
 };
 
 use super::{faint, gold, key_cap, mod_key, status_color};
@@ -36,15 +46,35 @@ pub enum ResponseStatus {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ResponseTab {
+    Preview,
     Body,
     Headers,
+}
+
+enum Preview {
+    #[cfg(target_os = "macos")]
+    Web {
+        view: std::rc::Rc<webview::WebView>,
+        description: Option<String>,
+    },
+    #[cfg(target_os = "linux")]
+    WebKit(linux::WebView),
+    Loading,
+    Failed(String),
+    Html(Entity<TextViewState>),
+    Image {
+        image: Arc<gpui_kit::RenderImage>,
+        description: String,
+    },
 }
 
 pub struct ResponsePanel {
     status: ResponseStatus,
     body: Entity<EditorState>,
     tab: ResponseTab,
-    _ticker: Option<Task<()>>,
+    preview: Option<Preview>,
+    preview_kind: Option<Kind>,
+    task: Option<Task<()>>,
 }
 
 impl ResponsePanel {
@@ -54,15 +84,39 @@ impl ResponsePanel {
             status: ResponseStatus::Idle,
             body,
             tab: ResponseTab::Body,
-            _ticker: None,
+            preview: None,
+            preview_kind: None,
+            task: None,
         }
     }
 
     pub fn show(&mut self, status: ResponseStatus, window: &mut Window, cx: &mut Context<Self>) {
-        self._ticker = None;
+        // Dropping the task cancels delivery if another request was selected.
+        self.task = None;
+        self.preview_kind = None;
+        match self.preview.take() {
+            Some(Preview::Image { image, .. }) => cx.drop_image(image, Some(window)),
+            #[cfg(target_os = "linux")]
+            Some(Preview::WebKit(mut view)) => view.clear(cx),
+            _ => {}
+        }
         match &status {
             ResponseStatus::Done(response) => {
-                let (mut text, language) = response.display_body();
+                self.preview_kind = Kind::detect(response.content_type(), &response.body);
+                self.tab = if let Some(kind) = self.preview_kind {
+                    self.start_preview(kind, response, window, cx);
+                    ResponseTab::Preview
+                } else {
+                    ResponseTab::Body
+                };
+                let (mut text, language) = match self.preview_kind {
+                    Some(Kind::Html) => (
+                        preview::decode_html(response.content_type(), &response.body).into_owned(),
+                        "text",
+                    ),
+                    Some(Kind::Raster(Some(_))) => (String::new(), "text"),
+                    _ => response.display_body(),
+                };
                 if text.len() > MAX_DISPLAY_BYTES {
                     let mut cut = MAX_DISPLAY_BYTES;
                     while !text.is_char_boundary(cut) {
@@ -78,7 +132,7 @@ impl ResponsePanel {
             }
             ResponseStatus::Loading(_) => {
                 // Repaint the elapsed time while waiting.
-                self._ticker = Some(cx.spawn_in(window, async move |this, cx| {
+                self.task = Some(cx.spawn_in(window, async move |this, cx| {
                     loop {
                         cx.background_executor()
                             .timer(Duration::from_millis(100))
@@ -93,6 +147,154 @@ impl ResponsePanel {
         }
         self.status = status;
         cx.notify();
+    }
+
+    fn start_preview(
+        &mut self,
+        kind: Kind,
+        response: &Arc<HttpResponse>,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(target_os = "macos")]
+        if let Some(load) = webview::WebView::load(_window, kind, response) {
+            self.preview = Some(Preview::Web {
+                view: load.view,
+                description: None,
+            });
+            let response = response.clone();
+            self.task = Some(cx.spawn(async move |this, cx| {
+                while let Ok((width, height)) = load.events.recv().await {
+                    if width <= 0 || height <= 0 {
+                        _ = this.update(cx, |this, cx| {
+                            this.static_preview(kind, &response, cx);
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    if let Some(format) = &load.format {
+                        _ = this.update(cx, |this, cx| {
+                            if let Some(Preview::Web { description, .. }) = &mut this.preview {
+                                *description = Some(format!("{format} · {width} × {height}"));
+                                cx.notify();
+                            }
+                        });
+                    }
+                }
+            }));
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((view, frames)) = linux::WebView::load(kind, response) {
+            self.preview = Some(Preview::WebKit(view));
+            let response = response.clone();
+            self.task = Some(cx.spawn(async move |this, cx| {
+                while let Ok(frame) = frames.recv().await {
+                    _ = this.update(cx, |this, cx| {
+                        if let Some(Preview::WebKit(view)) = &mut this.preview {
+                            view.update(frame, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+                // The helper exited or rejected the document. Fall back locally.
+                _ = this.update(cx, |this, cx| {
+                    if let Some(Preview::WebKit(view)) = &mut this.preview {
+                        view.clear(cx);
+                        this.static_preview(kind, &response, cx);
+                        cx.notify();
+                    }
+                });
+            }));
+            return;
+        }
+        self.static_preview(kind, response, cx);
+    }
+
+    fn static_preview(&mut self, kind: Kind, response: &Arc<HttpResponse>, cx: &mut Context<Self>) {
+        let response = response.clone();
+        self.preview = Some(Preview::Loading);
+        self.task = Some(cx.spawn(async move |this, cx| {
+            let preview = cx
+                .background_executor()
+                .spawn(
+                    async move { preview::prepare(kind, response.content_type(), &response.body) },
+                )
+                .await;
+            _ = this.update(cx, |this, cx| {
+                // Start GPUI's asynchronous HTML parser now, even when the
+                // window is idle or the user is looking at another tab.
+                this.preview = Some(match preview {
+                    Ok(Prepared::Html(html)) => {
+                        Preview::Html(cx.new(|cx| TextViewState::html(&html, cx)))
+                    }
+                    Ok(Prepared::Image { image, description }) => {
+                        Preview::Image { image, description }
+                    }
+                    Err(_) if matches!(kind, Kind::Svg | Kind::Raster(_)) => Preview::Failed(
+                        "The image is damaged, too large, or in an unsupported format.".into(),
+                    ),
+                    Err(err) => Preview::Failed(err.to_string()),
+                });
+                cx.notify();
+            });
+        }));
+    }
+
+    fn render_preview(&self, cx: &Context<Self>) -> impl IntoElement {
+        let muted = cx.theme().muted_foreground;
+        let pane = v_flex().size_full().min_h_0().overflow_hidden();
+        match &self.preview {
+            #[cfg(target_os = "macos")]
+            Some(Preview::Web { view, description }) => web_pane(view.element(), description, cx),
+            #[cfg(target_os = "linux")]
+            Some(Preview::WebKit(view)) => web_pane(view.element(), &view.description, cx),
+            Some(Preview::Html(html)) => pane
+                .pt_2()
+                .gap_2()
+                .child(
+                    div().flex_1().min_h_0().overflow_hidden().child(
+                        TextView::new(html)
+                            .link(|_, _| None)
+                            .image_source(|_| gpui_kit::ImageSource::Custom(Arc::new(|_, _| None)))
+                            .scrollable(true)
+                            .selectable(true)
+                            .size_full(),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted)
+                        .child("Static HTML · Scripts and external resources are off"),
+                ),
+            Some(Preview::Image { image, description }) => pane
+                .gap_2()
+                .child(
+                    div().flex_1().min_h_0().w_full().overflow_hidden().child(
+                        img(image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::ScaleDown),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_center()
+                        .text_xs()
+                        .text_color(muted)
+                        .child(description.clone()),
+                ),
+            Some(Preview::Failed(reason)) => pane
+                .items_center()
+                .justify_center()
+                .gap_1()
+                .child("Preview unavailable")
+                .child(div().text_sm().text_color(muted).child(reason.clone())),
+            _ => pane
+                .items_center()
+                .justify_center()
+                .child(Spinner::new().small()),
+        }
     }
 
     fn render_summary(&self, response: &HttpResponse, cx: &mut Context<Self>) -> impl IntoElement {
@@ -192,6 +394,39 @@ impl ResponsePanel {
     }
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn web_pane(
+    view: impl IntoElement,
+    description: &Option<String>,
+    cx: &Context<ResponsePanel>,
+) -> gpui_kit::Div {
+    v_flex()
+        .size_full()
+        .min_h_0()
+        .overflow_hidden()
+        .gap_2()
+        .child(div().flex_1().min_h_0().w_full().child(view))
+        .when_some(description.clone(), |pane, caption| {
+            pane.child(
+                div()
+                    .text_center()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(caption),
+            )
+        })
+}
+
+fn clipboard_item(kind: Option<Kind>, response: &HttpResponse) -> ClipboardItem {
+    match kind {
+        Some(Kind::Raster(Some(format))) => Image::from_bytes(format, response.body.clone()).into(),
+        Some(Kind::Html) => ClipboardItem::new_string(
+            preview::decode_html(response.content_type(), &response.body).into_owned(),
+        ),
+        _ => ClipboardItem::new_string(String::from_utf8_lossy(&response.body).into_owned()),
+    }
+}
+
 /// A measured value with its unit set smaller and quieter: `142` `ms`.
 fn readout(value: String, cx: &gpui_kit::App) -> impl IntoElement {
     let (number, unit) = match value.rsplit_once(' ') {
@@ -221,6 +456,12 @@ impl Render for ResponsePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
         let container = v_flex().size_full().bg(cx.theme().background);
+        #[cfg(target_os = "macos")]
+        if self.tab != ResponseTab::Preview
+            && let Some(Preview::Web { view, .. }) = &self.preview
+        {
+            view.hide();
+        }
 
         match self.status.clone() {
             ResponseStatus::Idle => container.items_center().justify_center().child(
@@ -301,10 +542,20 @@ impl Render for ResponsePanel {
                     ),
             ),
             ResponseStatus::Done(response) => {
-                let selected = match self.tab {
-                    ResponseTab::Body => 0,
-                    ResponseTab::Headers => 1,
+                let kind = self.preview_kind;
+                let copy_image = matches!(kind, Some(Kind::Raster(Some(_))));
+                let tabs: &[_] = if kind.is_none() {
+                    &[ResponseTab::Body, ResponseTab::Headers]
+                } else if copy_image {
+                    &[ResponseTab::Preview, ResponseTab::Headers]
+                } else {
+                    &[
+                        ResponseTab::Preview,
+                        ResponseTab::Body,
+                        ResponseTab::Headers,
+                    ]
                 };
+                let selected = tabs.iter().position(|tab| *tab == self.tab).unwrap_or(0);
                 let copy_response = response.clone();
                 container
                     .child(
@@ -324,30 +575,32 @@ impl Render for ResponsePanel {
                                     .underline()
                                     .small()
                                     .selected_index(selected)
-                                    .child(Tab::new().label("Body"))
-                                    .child(
-                                        Tab::new()
-                                            .label(format!("Headers {}", response.headers.len())),
-                                    )
-                                    .on_click(cx.listener(|this, index: &usize, _, cx| {
-                                        this.tab = if *index == 0 {
-                                            ResponseTab::Body
-                                        } else {
-                                            ResponseTab::Headers
-                                        };
+                                    .children(tabs.iter().map(|tab| {
+                                        Tab::new().label(match tab {
+                                            ResponseTab::Preview => "Preview".to_string(),
+                                            ResponseTab::Body => "Body".to_string(),
+                                            ResponseTab::Headers => {
+                                                format!("Headers {}", response.headers.len())
+                                            }
+                                        })
+                                    }))
+                                    .on_click(cx.listener(move |this, index: &usize, _, cx| {
+                                        this.tab = tabs[*index];
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 Button::new("copy-body")
                                     .icon(IconName::Copy)
-                                    .label("Copy body")
+                                    .label(if copy_image {
+                                        "Copy image"
+                                    } else {
+                                        "Copy body"
+                                    })
                                     .xsmall()
                                     .ghost()
                                     .on_click(move |_, window, cx| {
-                                        let text = String::from_utf8_lossy(&copy_response.body)
-                                            .into_owned();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                        cx.write_to_clipboard(clipboard_item(kind, &copy_response));
                                         window.push_notification(
                                             Notification::success("Copied the response body"),
                                             cx,
@@ -357,6 +610,11 @@ impl Render for ResponsePanel {
                     )
                     .child(div().flex_1().min_h_0().px_2().pt_2().map(|this| {
                         match self.tab {
+                            ResponseTab::Preview => this
+                                .px_4()
+                                .pb_4()
+                                .overflow_hidden()
+                                .child(self.render_preview(cx)),
                             ResponseTab::Body => this.child(
                                 Editor::new(&self.body)
                                     .readonly(true)

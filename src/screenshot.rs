@@ -55,7 +55,24 @@ pub fn schedule(window: AnyWindowHandle, view: Entity<AppView>, cx: &mut App) {
         window
             .update(cx, |_, window, cx| window.draw(cx).clear(cx))
             .ok();
-        match window.update(cx, |_, window, _| window.render_to_image()) {
+        #[cfg(target_os = "macos")]
+        let capture = {
+            // Let the native child lay out after the explicit draw.
+            timer(250).await;
+            let mut capture = window.update(cx, |_, window, _| window.render_to_image());
+            if let Ok(Ok(image)) = &mut capture
+                && let Ok(Some(receiver)) =
+                    window.update(cx, |_, window, _| native::snapshot(window))
+                && let Ok((png, x, y)) = receiver.recv().await
+                && let Ok(view) = image::load_from_memory(&png)
+            {
+                image::imageops::overlay(image, &view.to_rgba8(), x.into(), y.into());
+            }
+            capture
+        };
+        #[cfg(not(target_os = "macos"))]
+        let capture = window.update(cx, |_, window, _| window.render_to_image());
+        match capture {
             Ok(Ok(image)) => match image.save(&path) {
                 Ok(()) => eprintln!("intesomnia: wrote {}", path.to_string_lossy()),
                 Err(err) => eprintln!("intesomnia: could not save screenshot: {err}"),
@@ -66,4 +83,49 @@ pub fn schedule(window: AnyWindowHandle, view: Entity<AppView>, cx: &mut App) {
         cx.update(|cx| cx.quit());
     })
     .detach();
+}
+
+#[cfg(target_os = "macos")]
+mod native {
+    use std::ffi::c_void;
+
+    use gpui_kit::Window;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    type Snapshot = (Vec<u8>, i32, i32);
+
+    unsafe extern "C" {
+        fn intesomnia_web_snapshot(
+            parent: *mut c_void,
+            done: extern "C" fn(*mut c_void, *const u8, usize, i32, i32),
+            context: *mut c_void,
+        );
+    }
+
+    extern "C" fn done(context: *mut c_void, data: *const u8, len: usize, x: i32, y: i32) {
+        // SAFETY: The bridge invokes this exactly once and owns the PNG
+        // buffer for the duration of this call only.
+        let sender = unsafe { Box::from_raw(context.cast::<async_channel::Sender<Snapshot>>()) };
+        if !data.is_null() {
+            let bytes = unsafe { std::slice::from_raw_parts(data, len) };
+            let _ = sender.try_send((bytes.to_vec(), x, y));
+        }
+    }
+
+    pub fn snapshot(window: &Window) -> Option<async_channel::Receiver<Snapshot>> {
+        let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).ok()?.as_raw()
+        else {
+            return None;
+        };
+        let (sender, receiver) = async_channel::bounded::<Snapshot>(1);
+        // SAFETY: Called on the main thread with the window's live NSView.
+        unsafe {
+            intesomnia_web_snapshot(
+                handle.ns_view.as_ptr(),
+                done,
+                Box::into_raw(Box::new(sender)).cast(),
+            );
+        }
+        Some(receiver)
+    }
 }
