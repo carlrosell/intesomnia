@@ -20,8 +20,15 @@ Rust with [GPUI Kit](https://gpui-kit.com). Runs on macOS and Linux.
   completion, a variables editor, and a **Docs** panel that browses the schema
   from an introspection query (types, fields, arguments, enums, search, copy
   as SDL).
-- **Responses**: status, time and size, pretty-printed and searchable JSON
-  body, headers, copy body.
+- **Responses**: status, time and size, pretty-printed and searchable JSON,
+  headers, and body copying. HTML and images open in **Preview**. Switch to
+  **Body** for HTML or SVG source. Raster images show their dimensions and
+  can be copied at the original resolution.
+- **Native previews on macOS and Linux** use WebKit to display the response without
+  resending the request. HTML can load stylesheets, fonts, and images from
+  the final URL’s origin. Each preview uses a temporary session with page
+  JavaScript, form submissions, and navigation disabled. If WebKit is
+  unavailable, images and formatted HTML render locally without external assets.
 - **Environment**: variables used as `{{ name }}` in URLs, params, headers,
   bodies and auth.
 - **Copy as cURL** from the request context menu, to share a request back.
@@ -40,7 +47,8 @@ Get the [latest release](https://github.com/carlrosell/intesomnia/releases/lates
   only asks once to confirm opening an app from the internet.
 - **Linux** (x86_64 and arm64, glibc 2.35 or newer, X11 or Wayland): extract
   `Intesomnia-<version>-linux-<arch>.tar.gz` and run `./install.sh` inside it,
-  without sudo. `./install.sh --remove` uninstalls; your workspace is kept.
+  without sudo. For styled HTML, install the [WebKitGTK runtime](#linux).
+  `./install.sh --remove` uninstalls and keeps your workspace.
 
 ### Updates
 
@@ -66,7 +74,15 @@ cargo run --release
 
 ### Linux
 
-Debian / Ubuntu:
+For native previews, install WebKitGTK 4.1 (2.40 or newer) and the system
+Python 3 bindings for GTK 3 and Cairo. The app runs an offscreen WebKit view
+in a separate process and displays its viewport in the response panel. Scroll
+and resize work on both X11 and Wayland. The helper is included in the binary.
+
+- Debian / Ubuntu: `sudo apt install gir1.2-webkit2-4.1 python3-gi-cairo`
+- Fedora: `sudo dnf install webkit2gtk4.1 python3-gobject python3-cairo`
+
+To build from source on Debian / Ubuntu:
 
 ```sh
 sudo apt install pkg-config clang libfontconfig-dev libfreetype-dev libwayland-dev \
