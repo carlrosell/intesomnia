@@ -1,8 +1,11 @@
 //! The main window: title bar, request sidebar, request editor, response and
 //! GraphQL docs, plus the curl import and environment dialogs.
 
+mod sidebar;
+mod tree;
+
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -52,6 +55,8 @@ actions!(
         ToggleTheme,
         DuplicateRequest,
         DeleteRequest,
+        SelectAllRequests,
+        ClearRequestSelection,
         CopyAsCurl,
         FocusUrl,
         CheckForUpdates,
@@ -72,6 +77,10 @@ pub struct AppView {
     schema_fetching: Option<String>,
     responses: HashMap<Uuid, ResponseStatus>,
     in_flight: HashMap<Uuid, tokio::task::AbortHandle>,
+    list_focus: FocusHandle,
+    list_scroll: gpui_kit::ScrollHandle,
+    filtered_collapsed: HashSet<Uuid>,
+    selection: tree::Selection,
     filter: Entity<InputState>,
     filter_text: String,
     environment: Entity<KvEditor>,
@@ -123,6 +132,7 @@ impl AppView {
             cx.subscribe(&filter, |this, state, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.filter_text = state.read(cx).value().to_string();
+                    this.filtered_collapsed.clear();
                     cx.notify();
                 }
             }),
@@ -159,6 +169,10 @@ impl AppView {
             schema_fetching: None,
             responses: HashMap::new(),
             in_flight: HashMap::new(),
+            list_focus: cx.focus_handle(),
+            list_scroll: gpui_kit::ScrollHandle::new(),
+            filtered_collapsed: HashSet::new(),
+            selection: tree::Selection::default(),
             filter,
             filter_text: String::new(),
             environment,
@@ -201,6 +215,11 @@ impl AppView {
     }
 
     fn select(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        self.selection.reset(Some(id));
+        self.open_request(id, window, cx);
+    }
+
+    fn open_request(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request) = self.workspace.request(id).cloned() else {
             return;
         };
@@ -365,6 +384,9 @@ impl AppView {
         cx.spawn_in(window, async move |this, cx| {
             let result = handle.await;
             this.update_in(cx, |this, window, cx| {
+                if this.workspace.request(id).is_none() {
+                    return;
+                }
                 let status = match result {
                     Ok(Ok(response)) => ResponseStatus::Done(Arc::new(response)),
                     Ok(Err(err)) => ResponseStatus::Failed(format!("{err:#}").into()),
@@ -418,7 +440,7 @@ impl AppView {
                 if self.workspace.request(id).is_none() {
                     anyhow::bail!("No request with id {id}");
                 }
-                self.delete_request(id, window, cx);
+                self.delete_requests(&[id].into(), window, cx);
             }
             Op::SetEnvironment { environment } => {
                 self.workspace.environment = environment.clone();
@@ -568,30 +590,43 @@ impl AppView {
         }
     }
 
-    fn delete_request(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(index) = self.workspace.requests.iter().position(|r| r.id == id) else {
-            return;
-        };
-        self.workspace.requests.remove(index);
-        self.responses.remove(&id);
-        if let Some(handle) = self.in_flight.remove(&id) {
-            handle.abort();
+    fn delete_requests(
+        &mut self,
+        ids: &HashSet<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let visible = self.visible_requests();
+        let active = self.selected_id();
+        self.workspace.remove_requests(ids);
+        self.selection.ids.retain(|id| !ids.contains(id));
+        for id in ids {
+            self.responses.remove(id);
+            if let Some(handle) = self.in_flight.remove(id) {
+                handle.abort();
+            }
         }
-        if self.selected_id() == Some(id) {
+        if active.is_some_and(|id| ids.contains(&id)) {
+            let index = visible
+                .iter()
+                .position(|id| Some(*id) == active)
+                .unwrap_or(0);
+            let next = visible[index..]
+                .iter()
+                .chain(visible[..index].iter().rev())
+                .find(|id| !ids.contains(id))
+                .copied()
+                .or_else(|| self.workspace.requests.first().map(|r| r.id));
+            if let Some(next) = next {
+                self.select(next, window, cx);
+                return;
+            }
             self.editor = None;
             self.editor_subscription = None;
             self.workspace.selected = None;
-            let next = self
-                .workspace
-                .requests
-                .get(index.min(self.workspace.requests.len().saturating_sub(1)))
-                .map(|r| r.id);
-            match next {
-                Some(next) => self.select(next, window, cx),
-                None => self
-                    .response
-                    .update(cx, |panel, cx| panel.show(ResponseStatus::Idle, window, cx)),
-            }
+            self.selection.reset(None);
+            self.response
+                .update(cx, |panel, cx| panel.show(ResponseStatus::Idle, window, cx));
         }
         self.schedule_save(cx);
         cx.notify();
@@ -601,10 +636,13 @@ impl AppView {
         let Some(mut copy) = self.workspace.request(id).cloned() else {
             return;
         };
-        copy.id = Uuid::new_v4();
+        let new_id = Uuid::new_v4();
+        copy.id = new_id;
         copy.name = format!("{} (copy)", copy.name);
         self.select(id, window, cx);
+        let parent = self.workspace.request_folders.get(&id).copied();
         self.add_request(copy, window, cx);
+        self.workspace.move_requests(&[new_id].into(), parent);
     }
 
     fn copy_as_curl(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -684,9 +722,7 @@ impl AppView {
     }
 
     fn on_delete(&mut self, _: &DeleteRequest, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_id() {
-            self.delete_request(id, window, cx);
-        }
+        self.confirm_delete(self.selection.ids.clone(), window, cx);
     }
 
     fn on_copy_as_curl(&mut self, _: &CopyAsCurl, window: &mut Window, cx: &mut Context<Self>) {
@@ -989,190 +1025,6 @@ impl AppView {
                                 this.on_toggle_theme(&ToggleTheme, window, cx)
                             })),
                     ),
-            )
-    }
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let filter = self.filter_text.trim().to_lowercase();
-        let selected = self.selected_id();
-        let view = cx.entity();
-
-        let new_menu = Button::new("new-request")
-            .icon(IconName::Plus)
-            .ghost()
-            .xsmall()
-            .tooltip("New request")
-            .dropdown_menu(move |menu, window, _| {
-                menu.item(
-                    PopupMenuItem::new("HTTP request")
-                        .icon(IconName::Globe)
-                        .on_click(window.listener_for(&view, |this, _, window, cx| {
-                            this.on_new_request(&NewRequest, window, cx)
-                        })),
-                )
-                .item(
-                    PopupMenuItem::new("GraphQL request")
-                        .icon(IconName::Network)
-                        .on_click(window.listener_for(&view, |this, _, window, cx| {
-                            this.on_new_graphql(&NewGraphQlRequest, window, cx)
-                        })),
-                )
-                .separator()
-                .item(
-                    PopupMenuItem::new("Import from cURL…")
-                        .icon(IconName::Inbox)
-                        .on_click(window.listener_for(&view, |this, _, window, cx| {
-                            this.open_import_dialog(window, cx)
-                        })),
-                )
-            });
-
-        let rows = self
-            .workspace
-            .requests
-            .iter()
-            .filter(|r| {
-                filter.is_empty()
-                    || r.name.to_lowercase().contains(&filter)
-                    || r.url.to_lowercase().contains(&filter)
-            })
-            .map(|request| {
-                let id = request.id;
-                let is_selected = Some(id) == selected;
-                let (label, color) = method_label(request, cx);
-                let view = cx.entity();
-                div()
-                    .id(SharedString::from(format!("req-{id}")))
-                    .mx_2()
-                    .px_2()
-                    .py(px(5.))
-                    .rounded(cx.theme().radius)
-                    .cursor_pointer()
-                    .when(is_selected, |this| {
-                        this.bg(cx.theme().sidebar_accent)
-                            .text_color(cx.theme().sidebar_accent_foreground)
-                    })
-                    .when(!is_selected, |this| {
-                        this.hover(|s| s.bg(cx.theme().sidebar_accent.opacity(0.55)))
-                    })
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                div()
-                                    .w(px(36.))
-                                    .flex_shrink_0()
-                                    .font_family(cx.theme().mono_font_family.clone())
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color)
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .text_ellipsis()
-                                    .whitespace_nowrap()
-                                    .text_sm()
-                                    .child(if request.name.trim().is_empty() {
-                                        request.suggested_name()
-                                    } else {
-                                        request.name.clone()
-                                    }),
-                            )
-                            .when(self.in_flight.contains_key(&id), |this| {
-                                this.child(gpui_kit::component::spinner::Spinner::new().xsmall())
-                            }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.selected_id() != Some(id) {
-                            this.select(id, window, cx);
-                        }
-                    }))
-                    .context_menu(move |menu, window, _| {
-                        menu.item(
-                            PopupMenuItem::new("Duplicate")
-                                .icon(IconName::Copy)
-                                .on_click(window.listener_for(
-                                    &view,
-                                    move |this, _, window, cx| {
-                                        this.duplicate_request(id, window, cx)
-                                    },
-                                )),
-                        )
-                        .item(
-                            PopupMenuItem::new("Copy as cURL")
-                                .icon(IconName::SquareTerminal)
-                                .on_click(
-                                    window.listener_for(&view, move |this, _, window, cx| {
-                                        this.copy_as_curl(id, window, cx)
-                                    }),
-                                ),
-                        )
-                        .separator()
-                        .item(
-                            PopupMenuItem::new("Delete")
-                                .icon(IconName::Delete)
-                                .danger()
-                                .on_click(
-                                    window.listener_for(&view, move |this, _, window, cx| {
-                                        this.delete_request(id, window, cx)
-                                    }),
-                                ),
-                        )
-                    })
-            })
-            .collect::<Vec<_>>();
-
-        v_flex()
-            .size_full()
-            .bg(cx.theme().sidebar)
-            .text_color(cx.theme().sidebar_foreground)
-            .child(
-                h_flex()
-                    .pl_4()
-                    .pr_2()
-                    .pt_2()
-                    .pb_2()
-                    .justify_between()
-                    .items_center()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Requests"),
-                    )
-                    .child(new_menu),
-            )
-            .child(
-                div().px_3().pb_2().child(
-                    Input::new(&self.filter)
-                        .small()
-                        .prefix(Icon::new(IconName::Search).small().text_color(faint(cx)))
-                        .cleanable(true),
-                ),
-            )
-            .child(
-                div()
-                    .id("request-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .child(v_flex().gap_0p5().pb_2().children(rows)),
-            )
-            .child(
-                h_flex()
-                    .px_4()
-                    .py_3()
-                    .gap_2()
-                    .items_center()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(key_cap(format!("{}V", mod_key()), cx))
-                    .child("New request from a copied curl"),
             )
     }
 }

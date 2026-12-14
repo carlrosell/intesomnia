@@ -201,6 +201,18 @@ When the app is open, agent changes go through it and appear in the window
 right away (over a socket in the data directory, readable only by you). When
 it is closed, they are written to the workspace file.
 
+## Organize requests
+
+Click the folder icon beside **Requests** to create a folder. Drag a request,
+a selection, or a folder onto another folder to move it. Drop on **Move to
+top level** above the list to move it out. Right-click a folder to rename it,
+create a subfolder, or remove it while keeping its contents.
+
+Use ⌘-click on macOS or Ctrl-click on Linux to toggle individual requests.
+Shift-click selects a range. With the list focused, ⌘/Ctrl A selects all
+visible requests. Click **Delete** and confirm to remove the selection.
+Filtering or collapsing a folder excludes hidden requests from the selection.
+
 ## Shortcuts
 
 <kbd>⌘</kbd> on macOS, <kbd>Ctrl</kbd> on Linux.

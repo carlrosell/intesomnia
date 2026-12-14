@@ -57,7 +57,7 @@ pub fn apply(workspace: &mut Workspace, op: Op) -> Result<()> {
         },
         Op::DeleteRequest { id } => {
             let before = workspace.requests.len();
-            workspace.requests.retain(|r| r.id != id);
+            workspace.remove_requests(&[id].into());
             if workspace.requests.len() == before {
                 bail!("No request with id {id}");
             }
