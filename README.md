@@ -148,6 +148,46 @@ are needed in CI.
 
 ### Release
 
+#### GitHub Actions
+
+Run [Release](https://github.com/carlrosell/intesomnia/actions/workflows/release.yml)
+from `main`. It tests and packages all three platforms, signs and notarizes
+the Apple Silicon app, then publishes the archives and SHA-256 files together.
+Only the publish job has write access. No personal GitHub token is needed.
+
+**One-time setup**
+
+In **Settings → Environments**, create `release` and restrict deployment to
+the `main` branch. Add these four **environment secrets** there. Repository
+Actions secrets also work, but environment secrets limit access to the signing job
+when used with branch restrictions. Keep the signing materials out of Git.
+
+| Secret | Value |
+| --- | --- |
+| `MACOS_CERTIFICATE_BASE64` | Base64 of a password-protected .p12 containing the Developer ID Application certificate and its private key for team `8JSX675783`. |
+| `MACOS_CERTIFICATE_PASSWORD` | The password chosen when exporting the .p12. |
+| `APPLE_ID` | Apple Account email with notarization access for that team. |
+| `APPLE_APP_SPECIFIC_PASSWORD` | An [app-specific password](https://account.apple.com/) for notarization. Never use your account password. |
+
+On the signing Mac, open **Keychain Access → My Certificates**, select the
+Developer ID Application identity with its private key, and export it as a
+password-protected .p12. Copy the encoded value with
+`base64 -i /path/to/DeveloperID.p12 | pbcopy`. Paste it into the secret field,
+then clear the clipboard. Keep the export secure.
+
+**Publish a version**
+
+1. Merge the Cargo version bump, updated lockfile and nonempty release notes
+   at `docs/releases/vX.Y.Z.md`. Leave the tag uncreated.
+2. Select **Actions → Release → Run workflow**, choose `main`, and enter the
+   version without the v, for example `0.2.0`. Approve the environment if needed.
+3. Check the [release](https://github.com/carlrosell/intesomnia/releases) for
+   one Mac zip, two Linux archives and their three checksums. If main moves
+   before publication, start a new run from the latest main. If an upload
+   fails, check for an existing tag or draft before retrying.
+
+#### Local alternative
+
 Releases are cut from an Apple Silicon Mac, because the Mac app must carry the
 Developer ID signature that in-app updates check for.
 

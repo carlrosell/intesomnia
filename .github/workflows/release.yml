@@ -1,0 +1,153 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Cargo version to publish, without v (for example 0.2.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: intesomnia-release
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify version, notes and unused tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          actual=$(cargo metadata --locked --format-version 1 --no-deps |
+            jq -er '.packages[] | select(.name == "intesomnia") | .version')
+          [[ "$VERSION" == "$actual" ]] || { echo "Cargo version is $actual"; exit 1; }
+          test -s "docs/releases/v$VERSION.md"
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION")
+          jq -e --arg ref "refs/tags/v$VERSION" 'all(.[]; .ref != $ref)' <<<"$tags"
+
+  build:
+    needs: prepare
+    uses: ./.github/workflows/build.yml
+
+  sign:
+    needs: build
+    runs-on: macos-latest
+    timeout-minutes: 45
+    environment: release
+    env:
+      BASE: Intesomnia-${{ inputs.version }}-macos-arm64
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: ${{ env.BASE }}
+      - name: Verify and unpack the CI build
+        run: |
+          set -euo pipefail
+          shasum -a 256 -c "$BASE.zip.sha256"
+          ditto -x -k "$BASE.zip" unpacked
+          codesign --verify --strict unpacked/Intesomnia.app
+          lipo unpacked/Intesomnia.app/Contents/MacOS/Intesomnia -verify_arch arm64
+      - name: Sign, notarize and staple
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          TEAM: '8JSX675783'
+        run: |
+          set -euo pipefail
+          : "${CERTIFICATE:?Missing MACOS_CERTIFICATE_BASE64}" "${CERT_PASSWORD:?Missing MACOS_CERTIFICATE_PASSWORD}"
+          : "${APPLE_ID:?Missing APPLE_ID}" "${APPLE_PASSWORD:?Missing APPLE_APP_SPECIFIC_PASSWORD}"
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          cert="$RUNNER_TEMP/signing.p12"
+          cleanup() {
+            rm -f "$cert"
+            security delete-keychain "$keychain" || true
+          }
+          trap cleanup EXIT
+          password=$(openssl rand -hex 32)
+          security create-keychain -p "$password" "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 3600 "$keychain"
+          printf '%s' "$CERTIFICATE" | base64 -D > "$cert"
+          security import "$cert" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm -f "$cert"
+          unset CERTIFICATE CERT_PASSWORD
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          identity=$(security find-identity -v -p codesigning "$keychain" |
+            awk -v team="($TEAM)" '/Developer ID Application:/ && index($0, team) {print $2}')
+          [[ "$identity" =~ ^[A-Fa-f0-9]{40}$ ]] || { echo "Expected one Developer ID Application identity for $TEAM"; exit 1; }
+          app=unpacked/Intesomnia.app
+          codesign --force --options runtime --timestamp --sign "$identity" "$app"
+          codesign --verify --strict "$app"
+          ditto -c -k --keepParent "$app" submission.zip
+          xcrun notarytool submit submission.zip --wait --apple-id "$APPLE_ID" \
+            --password "$APPLE_PASSWORD" --team-id "$TEAM"
+          xcrun stapler staple "$app"
+      - name: Verify final distribution archive
+        run: |
+          set -euo pipefail
+          mkdir signed
+          cd signed
+          ditto -c -k --keepParent ../unpacked/Intesomnia.app "$BASE.zip"
+          ditto -x -k "$BASE.zip" test
+          codesign --verify --strict test/Intesomnia.app
+          xcrun stapler validate test/Intesomnia.app
+          spctl --assess --type execute --verbose=2 test/Intesomnia.app
+          shasum -a 256 "$BASE.zip" > "$BASE.zip.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: signed-mac
+          path: signed/*.zip*
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: sign
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: signed-mac
+          path: dist
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: Intesomnia-*-linux-*
+          merge-multiple: true
+          path: dist
+      - name: Publish all verified packages together
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          cd dist
+          files=()
+          for platform in macos-arm64.zip linux-arm64.tar.gz linux-x86_64.tar.gz; do
+            file="Intesomnia-$VERSION-$platform"
+            test -s "$file"
+            sha256sum "$file" | cmp - "$file.sha256"
+            files+=("$file" "$file.sha256")
+          done
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] ||
+            { echo "main changed. Run Release again from main."; exit 1; }
+          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Intesomnia $VERSION" --notes-file "../docs/releases/v$VERSION.md" "${files[@]}"
