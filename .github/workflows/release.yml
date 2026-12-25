@@ -7,6 +7,11 @@ on:
         description: 'Cargo version to publish, without v (for example 0.2.0)'
         required: true
         type: string
+      publish:
+        description: 'Publish after successful validation (unchecked = build/test only)'
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -17,9 +22,14 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
+      - name: Require main
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "Run from main."; exit 1; }
+          [[ "$GITHUB_REF_PROTECTED" == true ]] || echo "::warning::main is not protected"
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -29,19 +39,26 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+            { echo "Enter a stable X.Y.Z version without v."; exit 1; }
           actual=$(cargo metadata --locked --format-version 1 --no-deps |
             jq -er '.packages[] | select(.name == "intesomnia") | .version')
           [[ "$VERSION" == "$actual" ]] || { echo "Cargo version is $actual"; exit 1; }
           test -s "docs/releases/v$VERSION.md"
-          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$VERSION")
-          jq -e --arg ref "refs/tags/v$VERSION" 'all(.[]; .ref != $ref)' <<<"$tags"
+          tag="v$VERSION"
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          jq -e --arg ref "refs/tags/$tag" 'type == "array" and all(.[]; .ref != $ref)' <<<"$tags" >/dev/null ||
+            { echo "$tag already exists; inspect it before proceeding."; exit 1; }
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          jq -se --arg tag "$tag" 'length > 0 and all(.[]; type == "array" and all(.[]; .tag_name != $tag))' <<<"$releases" >/dev/null ||
+            { echo "$tag already has a release or draft; inspect it before proceeding."; exit 1; }
 
   build:
     needs: prepare
     uses: ./.github/workflows/build.yml
 
   sign:
+    if: inputs.publish
     needs: build
     runs-on: macos-latest
     timeout-minutes: 45
@@ -116,8 +133,10 @@ jobs:
           compression-level: 0
 
   publish:
-    needs: sign
+    if: inputs.publish
+    needs: [prepare, build, sign]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -149,5 +168,33 @@ jobs:
           done
           [[ "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" == "$GITHUB_SHA" ]] ||
             { echo "main changed. Run Release again from main."; exit 1; }
-          gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
-            --title "Intesomnia $VERSION" --notes-file "../docs/releases/v$VERSION.md" "${files[@]}"
+          tag="v$VERSION"
+          tags=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag")
+          jq -e --arg ref "refs/tags/$tag" 'type == "array" and all(.[]; .ref != $ref)' <<<"$tags" >/dev/null ||
+            { echo "$tag already exists; inspect it before proceeding."; exit 1; }
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          jq -se --arg tag "$tag" 'length > 0 and all(.[]; type == "array" and all(.[]; .tag_name != $tag))' <<<"$releases" >/dev/null ||
+            { echo "$tag already has a release or draft; inspect it before proceeding."; exit 1; }
+          # Reserve the tag atomically. Creating an existing ref fails; never overwrite it.
+          # An interrupted publication deliberately leaves the tag/draft for manual review.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+            -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA" >/dev/null
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --title "Intesomnia $VERSION" --notes-file "../docs/releases/$tag.md" "${files[@]}"
+
+          # Confirm the complete draft and exact uploaded asset sizes before publishing.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100")
+          id=$(jq -ser --arg tag "$tag" '[.[][] | select(.tag_name == $tag and .draft)] |
+            if length == 1 then .[0].id else error("Expected exactly one draft") end' <<<"$releases")
+          assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/$id/assets?per_page=100")
+          jq -e 'type == "array" and length == 6 and all(.[]; .state == "uploaded")' <<<"$assets" >/dev/null
+          for file in "${files[@]}"; do
+            size=$(stat -c %s "$file")
+            digest="sha256:$(sha256sum "$file" | cut -d ' ' -f 1)"
+            jq -e --arg name "$file" --argjson size "$size" --arg digest "$digest" '
+              [ .[] | select(.name == $name and .size == $size and
+                (.digest == null or .digest == $digest)) ] | length == 1
+            ' <<<"$assets" >/dev/null
+          done
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --verify-tag --draft=false
